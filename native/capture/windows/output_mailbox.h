@@ -64,12 +64,15 @@ class OutputMailbox final {
   void RequestKeyFrame() {
     std::lock_guard<std::mutex> lock(mutex_);
     key_requested_ = true;
+    changed_.notify_one();
   }
 
   void SetBitrate(uint32_t bitrate) {
     if (bitrate < 1'000 || bitrate > ceiling_) throw std::runtime_error("Output bitrate exceeds its codec bounds");
     std::lock_guard<std::mutex> lock(mutex_);
+    if (bitrate_ == bitrate) return;
     bitrate_ = bitrate;
+    changed_.notify_one();
   }
 
   bool Accept(uint64_t generation) {

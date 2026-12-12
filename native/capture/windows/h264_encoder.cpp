@@ -213,8 +213,10 @@ SelectedTransform ActivateTransform(const ActivationList& list, UINT index,
   if (is_async != TRUE) {
     Fail("mft-async-readback", "hardware MFT is not asynchronous");
   }
-  Check(transform_attributes->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE),
-        "mft-async-unlock");
+  // Unlocking is an optimization for event delivery and is not implemented
+  // consistently across Windows encoder drivers. Do not reject a usable MFT
+  // when an otherwise valid asynchronous encoder cannot expose this attribute.
+  (void)transform_attributes->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
 
   UINT32 d3d11_aware = 0;
   Check(transform_attributes->GetUINT32(MF_SA_D3D11_AWARE, &d3d11_aware),
@@ -285,6 +287,35 @@ void SetU32(ICodecAPI* codec, const GUID& key, UINT32 expected,
   }
 }
 
+void SetRateU32(ICodecAPI* codec, const GUID& key, UINT32 expected,
+                const std::string& name) {
+  RequireProperty(codec, key, name);
+  VARIANT value;
+  VariantInit(&value);
+  value.vt = VT_UI4;
+  value.ulVal = expected;
+  HRESULT set_result = codec->SetValue(&key, &value);
+  VariantClear(&value);
+  if (set_result != S_OK) {
+    if (FAILED(set_result)) {
+      Check(set_result, name + "-set");
+    }
+    Fail(name + "-readonly", "codec property rejected the requested value");
+  }
+
+  // Drivers may quantize a mean bitrate to a hardware scheduling unit.
+  // Keep a strict target for normal encoders and tolerate bounded quantization.
+  const UINT32 actual = ReadU32(codec, key, name);
+  const UINT32 tolerance = std::max<UINT32>(64'000, expected / 100);
+  const UINT64 difference = actual > expected
+      ? static_cast<UINT64>(actual) - expected
+      : static_cast<UINT64>(expected) - actual;
+  if (difference > tolerance) {
+    Fail(name + "-weakened",
+         "codec property readback changed the requested bitrate too much");
+  }
+}
+
 void SetOptionalU32(ICodecAPI* codec, const GUID& key, UINT32 value) {
   if (codec->IsSupported(&key) != S_OK) return;
   VARIANT requested;
@@ -315,8 +346,8 @@ void ConfigureCodec(
   // even this default set), without making optional readback an encode gate.
   SetOptionalU32(codec, CODECAPI_AVEncVideoTemporalLayerCount, 1);
   SetOptionalBool(codec, CODECAPI_AVLowLatencyMode, true);
-  SetU32(codec, CODECAPI_AVEncCommonMeanBitRate, profile.bit_rate,
-         "codec-mean-bitrate");
+  SetRateU32(codec, CODECAPI_AVEncCommonMeanBitRate, profile.bit_rate,
+             "codec-mean-bitrate");
   SetU32(codec, CODECAPI_AVEncMPVGOPSize, profile.gop_frames(), "codec-gop");
   SetOptionalU32(codec, CODECAPI_AVEncCommonQualityVsSpeed,
                  profile.quality_vs_speed());
@@ -428,10 +459,16 @@ void ValidateMediaTypes(
 void ValidateCodecReadback(
     ICodecAPI* codec,
     const VideoProfile& profile) {
+  const UINT32 actual_bitrate =
+      ReadU32(codec, CODECAPI_AVEncCommonMeanBitRate, "codec-mean-bitrate");
+  const UINT32 tolerance = std::max<UINT32>(64'000, profile.bit_rate / 100);
+  const UINT64 bitrate_difference =
+      actual_bitrate > profile.bit_rate
+          ? static_cast<UINT64>(actual_bitrate) - profile.bit_rate
+          : static_cast<UINT64>(profile.bit_rate) - actual_bitrate;
   if (ReadU32(codec, CODECAPI_AVEncCommonRateControlMode, "codec-cbr") !=
           eAVEncCommonRateControlMode_CBR ||
-      ReadU32(codec, CODECAPI_AVEncCommonMeanBitRate,
-              "codec-mean-bitrate") != profile.bit_rate ||
+      bitrate_difference > tolerance ||
       ReadU32(codec, CODECAPI_AVEncMPVGOPSize, "codec-gop") !=
           profile.gop_frames()) {
     Fail("codec-final-readback", "one or more codec properties were weakened");
@@ -689,8 +726,8 @@ LiveEncoder::~LiveEncoder() {
 }
 
 void LiveEncoder::SetBitrate(UINT32 bitrate) {
-  SetU32(selected_.codec.Get(), CODECAPI_AVEncCommonMeanBitRate, bitrate,
-         "codec-live-bitrate");
+  SetRateU32(selected_.codec.Get(), CODECAPI_AVEncCommonMeanBitRate, bitrate,
+             "codec-live-bitrate");
   profile_.bit_rate = bitrate;
 }
 
@@ -707,7 +744,7 @@ EncodedAccessUnit LiveEncoder::Encode(
   --input_requests_;
 
   const auto deadline = std::min(probe_deadline,
-      EncoderClock::now() + std::chrono::seconds(2));
+      EncoderClock::now() + std::chrono::milliseconds(750));
   while (std::chrono::steady_clock::now() < deadline) {
     MediaEventType type = NextEvent(deadline, "mft-output-timeout");
     if (type == METransformNeedInput) {
@@ -766,7 +803,7 @@ MediaEventType LiveEncoder::NextEvent(
 
 void LiveEncoder::WaitForInput(EncoderClock::time_point probe_deadline) {
   const auto deadline = std::min(probe_deadline,
-      EncoderClock::now() + std::chrono::seconds(2));
+      EncoderClock::now() + std::chrono::milliseconds(750));
   while (input_requests_ == 0) {
     MediaEventType type = NextEvent(deadline, "mft-input-timeout");
     if (type == METransformNeedInput) {

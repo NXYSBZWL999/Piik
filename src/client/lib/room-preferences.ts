@@ -14,7 +14,9 @@ const roomPreferencesSchema = z.object({
   pictureFit: z.enum(["contain", "cover", "fill"]).default("contain"),
   pictureRotation: z.union([z.literal(0), z.literal(90), z.literal(180), z.literal(270)]).catch(0).default(0),
   previewAutoPause: z.boolean().default(true),
-  screenBufferTargetMs: z.number().min(0).max(MAX_PLAYBACK_BUFFER_TARGET_MS).nullable().default(null),
+  // Low latency is the safe default for live screen sharing. Users can raise
+  // this target explicitly for an unstable or high-jitter connection.
+  screenBufferTargetMs: z.number().min(0).max(MAX_PLAYBACK_BUFFER_TARGET_MS).nullable().default(0),
   routePreference: viewerRoutePreferenceSchema.default("auto"),
   overlayEnabled: z.boolean().default(false),
   overlayAppearance: z.object({
